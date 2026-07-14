@@ -11,9 +11,10 @@ import {
   getCitas,
   addCita,
   deleteCita,
-  getDbPath,
   closeDatabase,
   runAutoBackup,
+  generarZipRespaldo,
+  restaurarDesdeZip,
 } from './database.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -209,19 +210,23 @@ async function handleDeleteCita(_event, id) {
 }
 
 // Nombre por defecto del respaldo, con la fecha de hoy en formato
-// YYYY-MM-DD para que varios respaldos del mismo mes no se pisen entre sí.
-function nombreDeBackup() {
+// YYYY-MM-DD para que varios respaldos del mismo día no se pisen entre sí
+// sin preguntar (el diálogo de guardado igual deja elegir otro nombre).
+function nombreDeBackupCompleto() {
   const fecha = new Date().toISOString().slice(0, 10)
-  return `menteios_backup_${fecha}.db`
+  return `menteios_backup_completo_${fecha}.zip`
 }
 
-// --- Handlers de IPC para Respaldo/Restauración de la base de datos ------
+// --- Handlers de IPC para Respaldo/Restauración integral (DB + documentos) ---
+// Ambos delegan la parte de compresión/descompresión en database.js
+// (generarZipRespaldo/restaurarDesdeZip) — acá solo se coordina el diálogo
+// nativo y el manejo de errores, igual que el resto de los canales.
 async function handleExportDatabaseBackup() {
   try {
     const result = await dialog.showSaveDialog({
       title: 'Guardar Copia de Seguridad de Menteios',
-      defaultPath: nombreDeBackup(),
-      filters: [{ name: 'Base de datos Menteios', extensions: ['db'] }],
+      defaultPath: nombreDeBackupCompleto(),
+      filters: [{ name: 'Copia de seguridad Menteios', extensions: ['zip'] }],
     })
 
     if (result.canceled || !result.filePath) {
@@ -230,9 +235,9 @@ async function handleExportDatabaseBackup() {
     }
 
     // El archivo activo sigue abierto durante la copia — exportar es de
-    // solo lectura sobre menteios.db, no necesita cerrar la conexión (a
-    // diferencia de importar, que sí sobreescribe el original).
-    await fs.promises.copyFile(getDbPath(), result.filePath)
+    // solo lectura sobre menteios.db y documentos/, no necesita cerrar la
+    // conexión (a diferencia de importar, que sí sobreescribe el original).
+    generarZipRespaldo(result.filePath)
 
     console.log('[menteios:export-database-backup] Copia de seguridad guardada en:', result.filePath)
     return { success: true, path: result.filePath }
@@ -246,7 +251,7 @@ async function handleImportDatabaseBackup() {
   try {
     const result = await dialog.showOpenDialog({
       title: 'Selecciona la copia de seguridad de Menteios a restaurar',
-      filters: [{ name: 'Base de datos Menteios', extensions: ['db'] }],
+      filters: [{ name: 'Copia de seguridad Menteios', extensions: ['zip'] }],
       properties: ['openFile'],
     })
 
@@ -255,24 +260,24 @@ async function handleImportDatabaseBackup() {
       return { success: false, canceled: true }
     }
 
-    const origenBackup = result.filePaths[0]
+    const origenZip = result.filePaths[0]
 
     // Paso crítico: cerrar la conexión activa ANTES de sobrescribir el
     // archivo. better-sqlite3 mantiene el descriptor (y su WAL/SHM si
-    // aplica) abierto mientras `db` vive — copiar encima sin cerrar
-    // primero puede corromper el archivo restaurado.
+    // aplica) abierto mientras `db` vive — pisarlo sin cerrar primero
+    // puede corromper el archivo restaurado.
     closeDatabase()
 
     try {
-      await fs.promises.copyFile(origenBackup, getDbPath())
+      restaurarDesdeZip(origenZip)
     } finally {
-      // Se reabre pase lo que pase, incluso si la copia falló (archivo
-      // bloqueado, disco lleno, permisos) — la app no puede quedarse sin
-      // conexión a la base de datos.
+      // Se reabre pase lo que pase, incluso si la restauración falló
+      // (zip corrupto, disco lleno, permisos) — la app no puede quedarse
+      // sin conexión a la base de datos.
       initDatabase()
     }
 
-    console.log('[menteios:import-database-backup] Base de datos restaurada desde:', origenBackup)
+    console.log('[menteios:import-database-backup] Base de datos y documentos restaurados desde:', origenZip)
     return { success: true }
   } catch (error) {
     console.error('[menteios:import-database-backup] Error al restaurar el respaldo:', error)

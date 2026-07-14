@@ -7,6 +7,10 @@ import Database from 'better-sqlite3'
 import { app } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
+// `adm-zip` es puro JavaScript (sin bindings nativos) — a diferencia de
+// better-sqlite3, no necesita recompilarse para Electron ni por
+// plataforma. Misma API en macOS y Windows.
+import AdmZip from 'adm-zip'
 
 // Módulo aislado de persistencia — nadie fuera de este archivo importa
 // `better-sqlite3` directamente. `db` vive en memoria del proceso
@@ -47,6 +51,16 @@ export function initDatabase() {
   // desarrollo (o en los logs empaquetados) que el .db efectivamente
   // quedó en userData y no en la raíz del proyecto/bundle.
   console.log('[menteios:database] Base de datos SQLite en:', dbPath)
+
+  // Carpeta donde viven los documentos clínicos generados por las/los
+  // terapeutas — se asegura acá (igual que userData arriba) para que
+  // exista desde el primer arranque, tanto para guardarlos ahí en el
+  // futuro como para que el respaldo integral siempre tenga algo que
+  // comprimir (aunque esté vacía).
+  const documentosPath = getDocumentosPath()
+  if (!fs.existsSync(documentosPath)) {
+    fs.mkdirSync(documentosPath, { recursive: true })
+  }
 
   db = new Database(dbPath)
 
@@ -102,6 +116,13 @@ export function getDbPath() {
   return path.join(app.getPath('userData'), 'menteios.db')
 }
 
+// Carpeta donde se guardan los documentos clínicos generados (hojas de
+// seguimiento, formatos, etc.) — se respalda junto con el .db para que el
+// backup integral no pierda esos archivos.
+export function getDocumentosPath() {
+  return path.join(app.getPath('userData'), 'documentos')
+}
+
 // Cierra la conexión activa. Necesario antes de sobrescribir menteios.db
 // al restaurar un respaldo: better-sqlite3 mantiene el archivo (y su
 // WAL/SHM si aplica) abierto mientras `db` vive, y copiar encima de un
@@ -113,6 +134,40 @@ export function closeDatabase() {
     db.close()
     db = null
   }
+}
+
+// --- Respaldo integral (DB + documentos) en ZIP ----------------------------
+// Un solo .zip con `menteios.db` y toda la carpeta `documentos/` — tanto el
+// respaldo manual (botón "Respaldar Datos") como el automático al iniciar
+// usan esta misma función, así el formato del archivo es siempre el mismo
+// y cualquiera de los dos se puede restaurar con `restaurarDesdeZip`.
+export function generarZipRespaldo(rutaDestino) {
+  const zip = new AdmZip()
+
+  const dbPath = getDbPath()
+  if (fs.existsSync(dbPath)) {
+    zip.addLocalFile(dbPath)
+  }
+
+  const documentosPath = getDocumentosPath()
+  if (fs.existsSync(documentosPath)) {
+    // Segundo argumento: carpeta destino DENTRO del zip — así al
+    // descomprimir, los documentos vuelven a quedar en su propia carpeta
+    // "documentos/" y no sueltos junto al .db.
+    zip.addLocalFolder(documentosPath, 'documentos')
+  }
+
+  zip.writeZip(rutaDestino)
+}
+
+// Restaura un .zip de respaldo: lo descomprime directo en `userData`,
+// reemplazando `menteios.db` y la carpeta `documentos/`. Quien llama a
+// esta función es responsable de cerrar la conexión activa ANTES (con
+// `closeDatabase()`) y reabrirla después — acá solo se maneja el archivo.
+export function restaurarDesdeZip(rutaZip) {
+  const zip = new AdmZip(rutaZip)
+  // `overwrite: true` — sin esto, adm-zip no pisa archivos existentes.
+  zip.extractAllTo(app.getPath('userData'), true)
 }
 
 // --- Auto-respaldo al iniciar la app ---------------------------------------
@@ -140,9 +195,9 @@ export async function runAutoBackup() {
     const ahora = new Date()
     const fecha = ahora.toISOString().slice(0, 10)
     const hora = ahora.toTimeString().slice(0, 8).replace(/:/g, '-')
-    const rutaBackup = path.join(carpetaBackups, `menteios_auto_${fecha}_${hora}.db`)
+    const rutaBackup = path.join(carpetaBackups, `menteios_backup_completo_${fecha}_${hora}.zip`)
 
-    await fs.promises.copyFile(dbPath, rutaBackup)
+    generarZipRespaldo(rutaBackup)
     console.log('[Auto-Backup] Copia generada exitosamente en', rutaBackup)
 
     rotarBackupsAutomaticos(carpetaBackups)
@@ -158,7 +213,7 @@ export async function runAutoBackup() {
 function rotarBackupsAutomaticos(carpetaBackups) {
   const archivos = fs
     .readdirSync(carpetaBackups)
-    .filter((nombre) => nombre.endsWith('.db'))
+    .filter((nombre) => nombre.endsWith('.zip'))
     .map((nombre) => {
       const rutaCompleta = path.join(carpetaBackups, nombre)
       return { rutaCompleta, creado: fs.statSync(rutaCompleta).birthtime }
