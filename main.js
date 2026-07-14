@@ -11,6 +11,9 @@ import {
   getCitas,
   addCita,
   deleteCita,
+  getDbPath,
+  closeDatabase,
+  runAutoBackup,
 } from './database.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -205,8 +208,86 @@ async function handleDeleteCita(_event, id) {
   }
 }
 
+// Nombre por defecto del respaldo, con la fecha de hoy en formato
+// YYYY-MM-DD para que varios respaldos del mismo mes no se pisen entre sí.
+function nombreDeBackup() {
+  const fecha = new Date().toISOString().slice(0, 10)
+  return `menteios_backup_${fecha}.db`
+}
+
+// --- Handlers de IPC para Respaldo/Restauración de la base de datos ------
+async function handleExportDatabaseBackup() {
+  try {
+    const result = await dialog.showSaveDialog({
+      title: 'Guardar Copia de Seguridad de Menteios',
+      defaultPath: nombreDeBackup(),
+      filters: [{ name: 'Base de datos Menteios', extensions: ['db'] }],
+    })
+
+    if (result.canceled || !result.filePath) {
+      console.log('[menteios:export-database-backup] Cancelado por el usuario.')
+      return { success: false, canceled: true }
+    }
+
+    // El archivo activo sigue abierto durante la copia — exportar es de
+    // solo lectura sobre menteios.db, no necesita cerrar la conexión (a
+    // diferencia de importar, que sí sobreescribe el original).
+    await fs.promises.copyFile(getDbPath(), result.filePath)
+
+    console.log('[menteios:export-database-backup] Copia de seguridad guardada en:', result.filePath)
+    return { success: true, path: result.filePath }
+  } catch (error) {
+    console.error('[menteios:export-database-backup] Error al exportar el respaldo:', error)
+    return { success: false, error: error.message }
+  }
+}
+
+async function handleImportDatabaseBackup() {
+  try {
+    const result = await dialog.showOpenDialog({
+      title: 'Selecciona la copia de seguridad de Menteios a restaurar',
+      filters: [{ name: 'Base de datos Menteios', extensions: ['db'] }],
+      properties: ['openFile'],
+    })
+
+    if (result.canceled || result.filePaths.length === 0) {
+      console.log('[menteios:import-database-backup] Cancelado por el usuario.')
+      return { success: false, canceled: true }
+    }
+
+    const origenBackup = result.filePaths[0]
+
+    // Paso crítico: cerrar la conexión activa ANTES de sobrescribir el
+    // archivo. better-sqlite3 mantiene el descriptor (y su WAL/SHM si
+    // aplica) abierto mientras `db` vive — copiar encima sin cerrar
+    // primero puede corromper el archivo restaurado.
+    closeDatabase()
+
+    try {
+      await fs.promises.copyFile(origenBackup, getDbPath())
+    } finally {
+      // Se reabre pase lo que pase, incluso si la copia falló (archivo
+      // bloqueado, disco lleno, permisos) — la app no puede quedarse sin
+      // conexión a la base de datos.
+      initDatabase()
+    }
+
+    console.log('[menteios:import-database-backup] Base de datos restaurada desde:', origenBackup)
+    return { success: true }
+  } catch (error) {
+    console.error('[menteios:import-database-backup] Error al restaurar el respaldo:', error)
+    return { success: false, error: error.message }
+  }
+}
+
 app.whenReady().then(() => {
   initDatabase()
+
+  // Sin `await`: corre en segundo plano y no retrasa la apertura de la
+  // ventana. Sus propios errores ya quedan contenidos en su try/catch
+  // interno — no hace falta un .catch() acá.
+  runAutoBackup()
+
   createWindow()
 
   ipcMain.handle('menteios:download-word', handleDownloadWord)
@@ -218,6 +299,8 @@ app.whenReady().then(() => {
   ipcMain.handle('menteios:get-citas', handleGetCitas)
   ipcMain.handle('menteios:add-cita', handleAddCita)
   ipcMain.handle('menteios:delete-cita', handleDeleteCita)
+  ipcMain.handle('menteios:export-database-backup', handleExportDatabaseBackup)
+  ipcMain.handle('menteios:import-database-backup', handleImportDatabaseBackup)
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

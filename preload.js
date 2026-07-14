@@ -16,4 +16,6 @@ contextBridge.exposeInMainWorld('menteiosAPI', {
   getCitas: () => ipcRenderer.invoke('menteios:get-citas'),
   addCita: (cita) => ipcRenderer.invoke('menteios:add-cita', cita),
   deleteCita: (id) => ipcRenderer.invoke('menteios:delete-cita', id),
+  exportBackup: () => ipcRenderer.invoke('menteios:export-database-backup'),
+  importBackup: () => ipcRenderer.invoke('menteios:import-database-backup'),
 })

@@ -95,6 +95,85 @@ export function initDatabase() {
   return db
 }
 
+// Ruta del .db activo — la usan los handlers de respaldo/restauración en
+// main.js para copiar el archivo real sin duplicar aquí la lógica de
+// `path.join(app.getPath('userData'), ...)`.
+export function getDbPath() {
+  return path.join(app.getPath('userData'), 'menteios.db')
+}
+
+// Cierra la conexión activa. Necesario antes de sobrescribir menteios.db
+// al restaurar un respaldo: better-sqlite3 mantiene el archivo (y su
+// WAL/SHM si aplica) abierto mientras `db` vive, y copiar encima de un
+// archivo con descriptores abiertos puede corromperlo. `initDatabase()`
+// ya sabe reabrir después (su guarda `if (db) return db` deja de aplicar
+// en cuanto `db` vuelve a `null`).
+export function closeDatabase() {
+  if (db) {
+    db.close()
+    db = null
+  }
+}
+
+// --- Auto-respaldo al iniciar la app ---------------------------------------
+const MAX_RESPALDOS_AUTOMATICOS = 5
+
+// Corre en segundo plano justo después de que la conexión abre con éxito
+// (se llama sin `await` desde `app.whenReady()` en main.js) — un respaldo
+// fallido (disco lleno, permisos) nunca debe tumbar el arranque de la app,
+// por eso todo el cuerpo va en un solo try/catch que solo loguea el error.
+export async function runAutoBackup() {
+  try {
+    const dbPath = getDbPath()
+
+    // Instalación recién creada: todavía no hay .db que respaldar.
+    if (!fs.existsSync(dbPath)) return
+
+    const carpetaBackups = path.join(app.getPath('userData'), 'backups')
+    if (!fs.existsSync(carpetaBackups)) {
+      fs.mkdirSync(carpetaBackups, { recursive: true })
+    }
+
+    // Fecha + hora (no solo la fecha) en el nombre: si la app se abre más
+    // de una vez el mismo día, cada arranque genera su propio respaldo en
+    // vez de pisar el anterior.
+    const ahora = new Date()
+    const fecha = ahora.toISOString().slice(0, 10)
+    const hora = ahora.toTimeString().slice(0, 8).replace(/:/g, '-')
+    const rutaBackup = path.join(carpetaBackups, `menteios_auto_${fecha}_${hora}.db`)
+
+    await fs.promises.copyFile(dbPath, rutaBackup)
+    console.log('[Auto-Backup] Copia generada exitosamente en', rutaBackup)
+
+    rotarBackupsAutomaticos(carpetaBackups)
+  } catch (error) {
+    console.error('[Auto-Backup] Error al generar la copia automática:', error)
+  }
+}
+
+// Mantiene como máximo `MAX_RESPALDOS_AUTOMATICOS` archivos en la carpeta,
+// eliminando los más viejos primero. Ordena por fecha de creación real del
+// archivo (`birthtime`), no por nombre — así es robusto ante cualquier
+// cambio futuro en el formato del nombre del respaldo.
+function rotarBackupsAutomaticos(carpetaBackups) {
+  const archivos = fs
+    .readdirSync(carpetaBackups)
+    .filter((nombre) => nombre.endsWith('.db'))
+    .map((nombre) => {
+      const rutaCompleta = path.join(carpetaBackups, nombre)
+      return { rutaCompleta, creado: fs.statSync(rutaCompleta).birthtime }
+    })
+    .sort((a, b) => a.creado - b.creado)
+
+  const sobrantes = archivos.length - MAX_RESPALDOS_AUTOMATICOS
+  if (sobrantes <= 0) return
+
+  for (const { rutaCompleta } of archivos.slice(0, sobrantes)) {
+    fs.unlinkSync(rutaCompleta)
+    console.log('[Auto-Backup] Respaldo antiguo eliminado:', rutaCompleta)
+  }
+}
+
 // --- Pacientes ------------------------------------------------------------
 export function getPacientes() {
   return db.prepare('SELECT * FROM pacientes').all()
