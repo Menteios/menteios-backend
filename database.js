@@ -1,5 +1,11 @@
 import Database from 'better-sqlite3'
+// `app` solo existe en el proceso principal (nunca en el renderer) — este
+// archivo se importa exclusivamente desde electron/main.js, así que no
+// hace falta ningún manejo especial para "el lado que lo llama". No se
+// usa `safeStorage`: eso es para cifrar secretos (tokens, contraseñas);
+// el archivo .db no lo necesita, better-sqlite3 lo escribe tal cual.
 import { app } from 'electron'
+import fs from 'node:fs'
 import path from 'node:path'
 
 // Módulo aislado de persistencia — nadie fuera de este archivo importa
@@ -11,13 +17,37 @@ let db = null
 // `app.getPath('userData')` solo está garantizado después de que la app
 // esté "ready" — por eso la inicialización es explícita (se llama desde
 // `app.whenReady()` en main.js) y no un efecto de solo importar este
-// archivo. La carpeta de userData es específica de cada instalación
-// (ej. ~/Library/Application Support/menteios-frontend en Mac), así que
-// el .db queda en un lugar seguro y persistente en producción.
+// archivo.
+//
+// Por qué no puede vivir en la raíz del proyecto/build: en producción,
+// macOS empaqueta la app dentro de /Applications como solo lectura — un
+// `new Database('./menteios.db')` relativo a la raíz del bundle fallaría
+// al primer intento de escritura. `userData` es la carpeta correcta,
+// específica de cada instalación y con permisos de escritura garantizados
+// (ej. ~/Library/Application Support/menteios-frontend en Mac,
+// %APPDATA%/menteios-frontend en Windows, ~/.config/menteios-frontend en
+// Linux).
 export function initDatabase() {
   if (db) return db
 
-  const dbPath = path.join(app.getPath('userData'), 'menteios.db')
+  const userDataPath = app.getPath('userData')
+
+  // Electron normalmente ya crea esta carpeta sola, pero se verifica de
+  // todos modos: en una instalación realmente limpia (primer arranque,
+  // perfil de usuario nuevo, contenedor) no hay garantía de que exista
+  // todavía antes de que este código corra, y `better-sqlite3` no crea
+  // directorios por sí solo — solo el archivo.
+  if (!fs.existsSync(userDataPath)) {
+    fs.mkdirSync(userDataPath, { recursive: true })
+  }
+
+  const dbPath = path.join(userDataPath, 'menteios.db')
+
+  // Log explícito de la ruta real para poder confirmar en la terminal de
+  // desarrollo (o en los logs empaquetados) que el .db efectivamente
+  // quedó en userData y no en la raíz del proyecto/bundle.
+  console.log('[menteios:database] Base de datos SQLite en:', dbPath)
+
   db = new Database(dbPath)
 
   // SQLite trae las foreign keys DESACTIVADAS por default en cada nueva
