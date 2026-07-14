@@ -2,6 +2,11 @@ USE `menteios`;
 
 START TRANSACTION;
 
+-- Usuario de prueba para probar api/auth/login.php.
+-- usuario: admin  |  password: Admin1234  (hash generado con password_hash(), BCRYPT)
+INSERT IGNORE INTO `usuarios` (`id`, `usuario`, `email`, `password_hash`, `nombre`, `rol`, `estado`) VALUES
+  (1, 'admin', 'admin@menteios.test', '$2y$10$Yq/KiTTZw05MkYqkDD4D7.olnDZHVPnAlVDq7teKyYWu75Rurr8Z6', 'Administrador Menteios', 'Administrador', 'Activo');
+
 INSERT IGNORE INTO `tipos_terapia` (`id`, `nombre`) VALUES
   (1, 'Cognitivo-conductual'),
   (2, 'Terapia breve'),
