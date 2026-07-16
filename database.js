@@ -5,6 +5,7 @@ import Database from 'better-sqlite3'
 // usa `safeStorage`: eso es para cifrar secretos (tokens, contraseñas);
 // el archivo .db no lo necesita, better-sqlite3 lo escribe tal cual.
 import { app } from 'electron'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 // `adm-zip` es puro JavaScript (sin bindings nativos) — a diferencia de
@@ -75,6 +76,19 @@ export function initDatabase() {
   // PRIMARY KEY en SQLite NO impone NOT NULL por sí solo — hay que
   // declararlo aparte para que de verdad sea obligatorio.
   //
+  // `usuarios` va primero: `pacientes.usuario_id` la referencia, y aunque
+  // SQLite no exige que la tabla referenciada exista al momento de crear
+  // la que declara la FK, es más claro leerlas en este orden.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS usuarios (
+      id TEXT PRIMARY KEY NOT NULL,
+      nombre TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      creado_en TEXT NOT NULL
+    );
+  `)
+
   // `pacientes` trae todos los campos que ya usa la pantalla de
   // Pacientes (edad, diagnóstico, área a trabajar, plan de ejecución,
   // estado) — no solo los 4 mínimos del primer esquema — para que
@@ -89,7 +103,8 @@ export function initDatabase() {
       planesEjecucion TEXT,
       estado TEXT,
       telefono TEXT,
-      costoCita REAL
+      costoCita REAL,
+      usuario_id TEXT REFERENCES usuarios(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS citas (
@@ -106,6 +121,17 @@ export function initDatabase() {
     );
   `)
 
+  // Migración liviana: `CREATE TABLE IF NOT EXISTS` no toca una tabla
+  // `pacientes` que ya existía de antes de este cambio (instalaciones que
+  // ya venían corriendo la app), así que si a esa tabla le falta
+  // `usuario_id`, se agrega a mano. Es un no-op en instalaciones nuevas,
+  // donde la columna ya nació en el CREATE TABLE de arriba.
+  const columnasPacientes = db.prepare('PRAGMA table_info(pacientes)').all()
+  const tieneUsuarioId = columnasPacientes.some((columna) => columna.name === 'usuario_id')
+  if (!tieneUsuarioId) {
+    db.exec('ALTER TABLE pacientes ADD COLUMN usuario_id TEXT REFERENCES usuarios(id) ON DELETE CASCADE')
+  }
+
   return db
 }
 
@@ -121,6 +147,74 @@ export function getDbPath() {
 // backup integral no pierda esos archivos.
 export function getDocumentosPath() {
   return path.join(app.getPath('userData'), 'documentos')
+}
+
+// --- Autenticación local (usuarios + contraseñas) --------------------------
+// Todo con el módulo `crypto` nativo de Node — sin bcrypt ni ninguna otra
+// dependencia externa, para no sumar peso ni módulos nativos que recompilar
+// (a diferencia de better-sqlite3, que si necesita ese paso extra).
+//
+// PBKDF2-HMAC-SHA256 con 210,000 iteraciones — el mínimo recomendado por
+// OWASP (2023) para este esquema. `scryptSync` sería la alternativa
+// "memory-hard" (más cara de atacar con GPUs), pero para una app 100%
+// local sin superficie de ataque remota, PBKDF2 con suficientes
+// iteraciones ya es una defensa razonable y más simple de calibrar.
+const PBKDF2_ITERACIONES = 210_000
+const PBKDF2_KEYLEN = 64
+const PBKDF2_DIGEST = 'sha256'
+
+// Salt único de 16 bytes por usuario — se guarda junto con el hash (no en
+// una columna aparte) como "saltHex:hashHex", separados por ":". Así dos
+// personas con la misma contraseña nunca terminan con el mismo
+// password_hash, y no hace falta un esquema de columnas más elaborado.
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16)
+  const hash = crypto.pbkdf2Sync(password, salt, PBKDF2_ITERACIONES, PBKDF2_KEYLEN, PBKDF2_DIGEST)
+  return `${salt.toString('hex')}:${hash.toString('hex')}`
+}
+
+// Vuelve a derivar el hash con el mismo salt guardado y compara en TIEMPO
+// CONSTANTE (`crypto.timingSafeEqual`) en vez de con `===` — comparar
+// strings byte a byte con `===` corta apenas encuentra la primera
+// diferencia, lo que en teoría permite a un atacante inferir el hash
+// correcto midiendo cuánto tarda cada intento (timing attack).
+function verifyPassword(password, storedHash) {
+  const [saltHex, hashHex] = storedHash.split(':')
+  const salt = Buffer.from(saltHex, 'hex')
+  const hashGuardado = Buffer.from(hashHex, 'hex')
+  const hashIngresado = crypto.pbkdf2Sync(password, salt, PBKDF2_ITERACIONES, PBKDF2_KEYLEN, PBKDF2_DIGEST)
+
+  return crypto.timingSafeEqual(hashGuardado, hashIngresado)
+}
+
+// Crea el usuario con la contraseña ya encriptada — nunca se guarda ni se
+// devuelve la contraseña en texto plano, ni siquiera en el objeto de
+// retorno (por eso arma `usuario` a mano en vez de hacer `...row`, así un
+// futuro campo nuevo en la tabla no se filtra por accidente al frontend).
+export function createUsuario({ id, nombre, email, password }) {
+  const passwordHash = hashPassword(password)
+  const creadoEn = new Date().toISOString()
+
+  db.prepare(
+    'INSERT INTO usuarios (id, nombre, email, password_hash, creado_en) VALUES (@id, @nombre, @email, @passwordHash, @creadoEn)',
+  ).run({ id, nombre, email, passwordHash, creadoEn })
+
+  return { id, nombre, email }
+}
+
+// Devuelve el usuario (sin el hash) si el email existe y la contraseña es
+// correcta; `null` en cualquier otro caso. A propósito no se distingue
+// entre "no existe ese email" y "contraseña incorrecta" en el valor de
+// retorno — hacerlo le daría a quien intenta entrar una forma de
+// averiguar qué emails están registrados.
+export function autenticarUsuario(email, password) {
+  const usuario = db.prepare('SELECT * FROM usuarios WHERE email = ?').get(email)
+  if (!usuario) return null
+
+  const esValida = verifyPassword(password, usuario.password_hash)
+  if (!esValida) return null
+
+  return { id: usuario.id, nombre: usuario.nombre, email: usuario.email }
 }
 
 // Cierra la conexión activa. Necesario antes de sobrescribir menteios.db
@@ -230,14 +324,18 @@ function rotarBackupsAutomaticos(carpetaBackups) {
 }
 
 // --- Pacientes ------------------------------------------------------------
-export function getPacientes() {
-  return db.prepare('SELECT * FROM pacientes').all()
+// Todo filtrado/escrito por `usuarioId` (el terapeuta logueado) — nadie ve
+// ni toca pacientes de otra cuenta, ni siquiera adivinando un id por fuera
+// de la UI, porque el WHERE/AND vive acá, en el único lugar que toca la
+// base de datos.
+export function getPacientes(usuarioId) {
+  return db.prepare('SELECT * FROM pacientes WHERE usuario_id = ?').all(usuarioId)
 }
 
-export function addPaciente(paciente) {
+export function addPaciente(paciente, usuarioId) {
   db.prepare(
-    `INSERT INTO pacientes (id, nombre, edad, diagnostico, areaTrabajar, planesEjecucion, estado, telefono, costoCita)
-     VALUES (@id, @nombre, @edad, @diagnostico, @areaTrabajar, @planesEjecucion, @estado, @telefono, @costoCita)`,
+    `INSERT INTO pacientes (id, nombre, edad, diagnostico, areaTrabajar, planesEjecucion, estado, telefono, costoCita, usuario_id)
+     VALUES (@id, @nombre, @edad, @diagnostico, @areaTrabajar, @planesEjecucion, @estado, @telefono, @costoCita, @usuarioId)`,
   ).run({
     id: paciente.id,
     nombre: paciente.nombre,
@@ -248,23 +346,32 @@ export function addPaciente(paciente) {
     estado: paciente.estado ?? 'Activo',
     telefono: paciente.telefono ?? null,
     costoCita: paciente.costoCita ?? null,
+    usuarioId,
   })
   return paciente
 }
 
 // El DELETE FROM pacientes dispara el ON DELETE CASCADE de `citas` — no
-// hace falta borrar las citas del paciente a mano acá.
-export function deletePaciente(id) {
-  db.prepare('DELETE FROM pacientes WHERE id = ?').run(id)
+// hace falta borrar las citas del paciente a mano acá. El `AND usuario_id`
+// es lo que evita que el id de un paciente ajeno borre algo aunque
+// alguien lo mande a mano (bug o intento malicioso): si no es tuyo, el
+// DELETE no encuentra filas y no hace nada.
+export function deletePaciente(id, usuarioId) {
+  db.prepare('DELETE FROM pacientes WHERE id = ? AND usuario_id = ?').run(id, usuarioId)
 }
 
 // --- Citas ------------------------------------------------------------------
+// `citas` no tiene su propia columna `usuario_id` — pertenece a un
+// paciente, y el paciente ya sabe de quién es. Filtrar/verificar siempre
+// pasa por ese JOIN, así la propiedad de una cita nunca se puede
+// desincronizar de la propiedad de su paciente.
+//
 // `pacienteNombre` y `telefono` no se guardan en `citas` (serían datos
 // duplicados que podrían desincronizarse si el paciente cambia de nombre
 // o de teléfono) — se traen con un JOIN a `pacientes` en cada lectura,
 // igual que espera la UI (AgendaPanel usa `cita.telefono` para el botón
 // de WhatsApp, las tablas usan `cita.pacienteNombre`).
-export function getCitas() {
+export function getCitas(usuarioId) {
   return db
     .prepare(
       `SELECT
@@ -281,12 +388,24 @@ export function getCitas() {
          pacientes.telefono AS telefono
        FROM citas
        JOIN pacientes ON pacientes.id = citas.pacienteId
+       WHERE pacientes.usuario_id = ?
        ORDER BY citas.fecha, citas.hora`,
     )
-    .all()
+    .all(usuarioId)
 }
 
-export function addCita(cita) {
+export function addCita(cita, usuarioId) {
+  // El paciente de la cita tiene que ser del mismo usuario que la está
+  // creando — si no, ni se intenta el INSERT. Sin esto, alguien podría
+  // agendar una cita para un pacienteId de otro terapeuta con solo
+  // conocer/adivinar ese id.
+  const paciente = db
+    .prepare('SELECT id FROM pacientes WHERE id = ? AND usuario_id = ?')
+    .get(cita.pacienteId, usuarioId)
+  if (!paciente) {
+    throw new Error('El paciente no existe o no pertenece a este usuario.')
+  }
+
   db.prepare(
     `INSERT INTO citas (id, pacienteId, fecha, hora, tipoTerapia, duracion, estadoSesion, notasClinicas, monto)
      VALUES (@id, @pacienteId, @fecha, @hora, @tipoTerapia, @duracion, @estadoSesion, @notasClinicas, @monto)`,
@@ -304,6 +423,10 @@ export function addCita(cita) {
   return cita
 }
 
-export function deleteCita(id) {
-  db.prepare('DELETE FROM citas WHERE id = ?').run(id)
+export function deleteCita(id, usuarioId) {
+  db.prepare(
+    `DELETE FROM citas
+     WHERE id = ?
+       AND pacienteId IN (SELECT id FROM pacientes WHERE usuario_id = ?)`,
+  ).run(id, usuarioId)
 }

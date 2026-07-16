@@ -1,4 +1,5 @@
 import { app, BrowserWindow, shell, ipcMain, dialog } from 'electron'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,6 +16,8 @@ import {
   runAutoBackup,
   generarZipRespaldo,
   restaurarDesdeZip,
+  createUsuario,
+  autenticarUsuario,
 } from './database.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -149,19 +152,21 @@ async function handleBulkExport(_event, arrayMachotes) {
 // --- Handlers de IPC para Pacientes (persistencia real en SQLite) ---------
 // Mismo formato de respuesta { success, ... } que el resto de canales: el
 // renderer siempre distingue éxito real de error, nunca recibe un throw
-// crudo por IPC.
-async function handleGetPacientes() {
+// crudo por IPC. Todos reciben `usuarioId` — el terapeuta logueado — y lo
+// pasan tal cual a database.js, que es quien de verdad filtra/escribe con
+// ese id (acá no se toma ninguna decisión de seguridad, solo se reenvía).
+async function handleGetPacientes(_event, usuarioId) {
   try {
-    return { success: true, pacientes: getPacientes() }
+    return { success: true, pacientes: getPacientes(usuarioId) }
   } catch (error) {
     console.error('[menteios:get-pacientes] Error al leer pacientes:', error)
     return { success: false, error: error.message }
   }
 }
 
-async function handleAddPaciente(_event, paciente) {
+async function handleAddPaciente(_event, paciente, usuarioId) {
   try {
-    addPaciente(paciente)
+    addPaciente(paciente, usuarioId)
     return { success: true }
   } catch (error) {
     console.error('[menteios:add-paciente] Error al insertar paciente:', error)
@@ -169,9 +174,9 @@ async function handleAddPaciente(_event, paciente) {
   }
 }
 
-async function handleDeletePaciente(_event, id) {
+async function handleDeletePaciente(_event, id, usuarioId) {
   try {
-    deletePaciente(id)
+    deletePaciente(id, usuarioId)
     return { success: true }
   } catch (error) {
     console.error('[menteios:delete-paciente] Error al eliminar paciente:', error)
@@ -180,18 +185,18 @@ async function handleDeletePaciente(_event, id) {
 }
 
 // --- Handlers de IPC para Citas (persistencia real en SQLite) -------------
-async function handleGetCitas() {
+async function handleGetCitas(_event, usuarioId) {
   try {
-    return { success: true, citas: getCitas() }
+    return { success: true, citas: getCitas(usuarioId) }
   } catch (error) {
     console.error('[menteios:get-citas] Error al leer citas:', error)
     return { success: false, error: error.message }
   }
 }
 
-async function handleAddCita(_event, cita) {
+async function handleAddCita(_event, cita, usuarioId) {
   try {
-    addCita(cita)
+    addCita(cita, usuarioId)
     return { success: true }
   } catch (error) {
     console.error('[menteios:add-cita] Error al insertar cita:', error)
@@ -199,9 +204,9 @@ async function handleAddCita(_event, cita) {
   }
 }
 
-async function handleDeleteCita(_event, id) {
+async function handleDeleteCita(_event, id, usuarioId) {
   try {
-    deleteCita(id)
+    deleteCita(id, usuarioId)
     return { success: true }
   } catch (error) {
     console.error('[menteios:delete-cita] Error al eliminar cita:', error)
@@ -285,6 +290,41 @@ async function handleImportDatabaseBackup() {
   }
 }
 
+// --- Handlers de IPC para Autenticación local ------------------------------
+// El id lo genera acá (no en database.js) para seguir el mismo patrón que
+// pacientes/citas: la capa de persistencia recibe el registro ya armado,
+// no decide identificadores por su cuenta.
+async function handleAuthSignup(_event, { nombre, email, password }) {
+  try {
+    const id = crypto.randomUUID()
+    const usuario = createUsuario({ id, nombre, email, password })
+    return { success: true, user: usuario }
+  } catch (error) {
+    console.error('[menteios:auth-signup] Error al registrar usuario:', error)
+    // La violación de UNIQUE en `email` es el caso esperable (ya existe
+    // una cuenta con ese correo) — vale la pena distinguirlo del resto
+    // para que el frontend pueda mostrar un mensaje claro en vez de uno
+    // genérico de "algo salió mal".
+    if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      return { success: false, error: 'Ya existe una cuenta con ese correo.' }
+    }
+    return { success: false, error: error.message }
+  }
+}
+
+async function handleAuthLogin(_event, { email, password }) {
+  try {
+    const usuario = autenticarUsuario(email, password)
+    if (!usuario) {
+      return { success: false, error: 'Correo o contraseña incorrectos.' }
+    }
+    return { success: true, user: usuario }
+  } catch (error) {
+    console.error('[menteios:auth-login] Error al iniciar sesión:', error)
+    return { success: false, error: error.message }
+  }
+}
+
 app.whenReady().then(() => {
   initDatabase()
 
@@ -306,6 +346,8 @@ app.whenReady().then(() => {
   ipcMain.handle('menteios:delete-cita', handleDeleteCita)
   ipcMain.handle('menteios:export-database-backup', handleExportDatabaseBackup)
   ipcMain.handle('menteios:import-database-backup', handleImportDatabaseBackup)
+  ipcMain.handle('menteios:auth-signup', handleAuthSignup)
+  ipcMain.handle('menteios:auth-login', handleAuthLogin)
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
